@@ -988,6 +988,49 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
             );
         }
     }
+
+    // The single-record, uncounted path bypasses the clamping buffer. The
+    // argument record is produced by a shader, then consumed after a barrier.
+    // Check direct and indirect producers, with all supported buffer barrier
+    // forms and both unknown and explicit buffer-write masks.
+    for flags in [0u64, Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT] {
+        for indirect_writer in [false, true] {
+            for barrier_kind in 0..3 {
+                let words = memory.words();
+                words[..3].copy_from_slice(&[1, 1, 1]);
+                words[0x200 / 4] = 0;
+                words[GENERATED as usize / 4..][..3].copy_from_slice(&[0, 1, 1]);
+                let mut s = Stream::default();
+                if indirect_writer {
+                    let writer = stream::Indirect::Dispatch {
+                        pipeline: pipeline.handle,
+                        threads: pipeline.threads,
+                        heaps: (0, 0),
+                        arguments: &generated,
+                    };
+                    s.indirect_with_flags(writer, (w.handle, 0), 16, 1, None, WIDE, flags);
+                } else {
+                    s.dispatch_with_flags(pipeline.handle, pipeline.threads, (0, 0), &generated, [1, 1, 1], flags);
+                }
+                match barrier_kind {
+                    0 => s.barrier(),
+                    1 => s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT),
+                    _ => s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[w.handle]),
+                }
+                let reader = stream::Indirect::Dispatch {
+                    pipeline: pipeline.handle,
+                    threads: pipeline.threads,
+                    heaps: (0, 0),
+                    arguments: &counter,
+                };
+                s.indirect_with_flags(reader, (w.handle, GENERATED), 16, 1, None, WIDE, flags);
+                let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+                assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+                assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+                assert_eq!(memory.words()[0x200 / 4], 1, "single indirect dispatch (flags {flags:#x}, indirect writer {indirect_writer}, barrier {barrier_kind})");
+            }
+        }
+    }
     m.release(w.handle);
     m.release(pipeline.handle);
 }
